@@ -1,0 +1,16 @@
+# données locales / configuration
+config.json
+*.db
+*.log
+sc2pulse_reports.json
+spawningtool_session.json
+
+# pages sauvegardées (contiennent des données de compte)
+fav.html
+login.html
+
+# build
+__pycache__/
+dist/
+build/
+*.spec
