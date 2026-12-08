@@ -15,6 +15,8 @@ Il propose aussi un coach vocal de build orders (builds issus de [Spawning Tool]
 - Signalements SC2Pulse (tricheurs / griefers), mis en cache et rafraîchis toutes les 6 h
 - Build orders Spawning Tool avec annonce vocale des étapes (favoris accessibles après connexion)
 - Option pour lancer StarCraft II au démarrage de SC2 Scout
+- Adversaires au pseudo « code-barres » (`iiiiiiii`) : avertissement quand plusieurs comptes portent le même nom, historique filtré sur la race jouée
+- Mise à jour automatique : l'exe télécharge la dernière release GitHub et redémarre (jamais pendant une partie)
 
 ## Installation (exécutable Windows — recommandé)
 
@@ -63,5 +65,6 @@ Les données sont stockées à côté de l'exe (ou du script). Si ce dossier n'e
 | `sc2pulse_reports.json` | Cache des signalements SC2Pulse |
 | `spawningtool_session.json` | Session Spawning Tool (le mot de passe n'est pas enregistré) |
 | `sc2_scout.log` | Journal |
+| `lobby_debug\` | Copies des fichiers de lobby SC2 (diagnostic des BattleTags) |
 
 Pour repartir de zéro, supprime ces fichiers (l'index des replays sera reconstruit).

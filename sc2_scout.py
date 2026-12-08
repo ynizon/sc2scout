@@ -55,18 +55,21 @@ DB_FILE = os.path.join(BASE_DIR, "sc2_scout.db")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 LOG_FILE = os.path.join(BASE_DIR, "sc2_scout.log")
 PULSE_CACHE_FILE = os.path.join(BASE_DIR, "sc2pulse_reports.json")
+LOBBY_DEBUG_DIR = os.path.join(BASE_DIR, "lobby_debug")
 
 API_URL = "http://localhost:6119/game"
 POLL_API_SEC = 1.0
 SCAN_REPLAYS_SEC = 30
 RUSH_SECONDS = 7 * 60          # une partie plus courte = "partie courte" (rush probable)
-VERSION = "1.2.0"                # à incrémenter à chaque nouvelle version
+VERSION = "1.3.0"                # à incrémenter à chaque nouvelle version
 HIDE_OVERLAY_AFTER_SEC = 90    # l'overlay se ferme seul après 90 s de jeu
 RECENT_GAMES = 5
 MIN_GAME_SEC = 30             # ignore les parties abandonnées dès le début
 
 # signalements confirmés par SC2Pulse (tricheurs, griefers)
 PULSE_REPORTS_URL = "https://sc2pulse.nephest.com/sc2/api/character/report/list"
+GITHUB_LATEST_URL = "https://api.github.com/repos/ynizon/sc2scout/releases/latest"
+UPDATE_CHECK_SEC = 6 * 3600
 PULSE_REFRESH_SEC = 6 * 3600
 PULSE_RETRY_SEC = 10 * 60
 PULSE_REGIONS = {"US": 1, "EU": 2, "KR": 3, "CN": 5}
@@ -357,7 +360,8 @@ def cheat_flag(name):
     conn.close()
     for t in toons:
         if t in PULSE["by_toon"]:
-            return PULSE["by_toon"][t], True
+            # plusieurs comptes portent ce nom (ex. « iiiiiiii ») : rien ne dit que c'est lui
+            return PULSE["by_toon"][t], len(toons) == 1
     regions = {t.split("-")[0] for t in my_toons()}
     for t, kind in PULSE["by_name"].get(key, {}).items():
         if not regions or t.split("-")[0] in regions:
@@ -375,8 +379,16 @@ def my_names():
     return names
 
 
-def player_stats(name):
-    """Historique d'un joueur par rapport à moi : contre moi et avec moi."""
+def race_key(race):
+    """'Terr' (API) / 'Terran' (replay) -> 'terr' ; None si inconnue ou aléatoire."""
+    k = (race or "").strip()[:4].casefold()
+    return k if k in ("terr", "prot", "zerg") else None
+
+
+def player_stats(name, race=None):
+    """Historique d'un joueur par rapport à moi : contre moi et avec moi.
+
+    race : ne garde que les parties où il jouait cette race (sert à séparer les homonymes)."""
     conn = db_connect()
     rows = conn.execute("""
         SELECT g.date, g.duration, g.map, g.game_type,
@@ -409,9 +421,12 @@ def player_stats(name):
 
     games = [dict(date=r[0], duration=r[1], map=r[2], type=r[3], name=r[4], toon=r[5],
                   race=r[6], opponent=(r[7] != r[8]), my_result=r[9]) for r in rows]
+    if race_key(race):
+        games = [g for g in games if race_key(g["race"]) == race_key(race)]
     return {
         "name": name,
         "toons": len({g["toon"] for g in games}),
+        "vs_toons": len({g["toon"] for g in games if g["opponent"]}),
         "vs": summarize([g for g in games if g["opponent"]]),
         "with": summarize([g for g in games if not g["opponent"]]),
     }
@@ -472,11 +487,21 @@ def suggest_players(query, limit=8):
     return [(name, n) for _, n, name in scored[:limit]]
 
 
-def opponent_card(name, race_now=None):
-    """Résumé simple d'un adversaire pour l'affichage."""
-    vs = player_stats(name)["vs"]
+def opponent_card(name, race_now=None, battletag=None):
+    """Résumé simple d'un adversaire pour l'affichage.
+
+    Si plusieurs comptes différents portent ce nom (pseudos « code-barres » comme iiiiiiii),
+    on ne garde que les parties où il jouait la race annoncée et on le signale."""
+    stats = player_stats(name)
     card = {"name": CLAN_RE.sub("", name).strip(), "race": race_now, "n": 0,
-            "cheat": cheat_flag(name)}
+            "cheat": cheat_flag(name), "battletag": battletag, "multi": None}
+    if stats["vs_toons"] > 1:
+        filtered = bool(race_key(race_now))
+        if filtered:
+            stats = player_stats(name, race_now)
+        card["multi"] = (stats["vs_toons"] if not filtered else player_stats(name)["vs_toons"],
+                         race_now if filtered else None)
+    vs = stats["vs"]
     if vs:
         card.update(n=vs["n"], wins=vs["wins"], losses=vs["losses"], avg=vs["avg"],
                     rush=vs["short"] >= 2 and vs["short"] / vs["n"] >= 0.4)
@@ -494,7 +519,100 @@ def game_cards(api_players):
         return 1 if p.get("id", 0) <= half else 2
 
     opponents = [p for p in humans if p is not me and (me is None or team_of(p) != team_of(me))]
-    return [opponent_card(p["name"], p.get("race")) for p in opponents]
+    tags = lobby_battletags()
+    return [opponent_card(p["name"], p.get("race"), battletag_for(p["name"], tags))
+            for p in opponents]
+
+
+# ==========================================================================
+# Fichier de lobby (BattleTags complets, ex. « iiiiiiii#2847 »)
+# ==========================================================================
+# SC2 écrit un fichier temporaire *.battlelobby au chargement d'une partie, qui contient
+# les BattleTags. Son emplacement exact varie : on cherche dans les dossiers temporaires de SC2.
+BATTLETAG_RE = re.compile(rb"([^\x00-\x20#<>\[\]]{1,24})#(\d{3,6})")
+
+
+def lobby_temp_dirs():
+    tmp = os.environ.get("TEMP") or os.path.join(os.environ.get("LOCALAPPDATA", ""), "Temp")
+    seen, out = set(), []
+    for name in ("StarCraft II", "Starcraft II"):
+        d = os.path.join(tmp, name)
+        k = os.path.normcase(os.path.realpath(d))
+        if k not in seen and os.path.isdir(d):
+            seen.add(k)
+            out.append(d)
+    return out
+
+
+def find_lobby_files(max_age=6 * 3600):
+    files = []
+    for d in lobby_temp_dirs():
+        files += glob.glob(os.path.join(d, "**", "*.battlelobby"), recursive=True)
+    now = time.time()
+    files = [f for f in files if now - os.path.getmtime(f) < max_age]
+    return sorted(files, key=os.path.getmtime, reverse=True)
+
+
+def lobby_battletags():
+    """BattleTags trouvés dans le fichier de lobby le plus récent : [(nom, '#1234')]."""
+    files = find_lobby_files()
+    if not files:
+        return []
+    try:
+        with open(files[0], "rb") as f:
+            data = f.read()
+    except OSError as e:
+        log(f"Lobby : lecture impossible de {files[0]} : {e}")
+        return []
+    tags = []
+    for m in BATTLETAG_RE.finditer(data):
+        try:
+            name = m.group(1).decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        t = (name, "#" + m.group(2).decode())
+        if t not in tags:
+            tags.append(t)
+    return tags
+
+
+def battletag_for(name, tags):
+    """Discriminant du BattleTag d'un joueur, s'il n'y a qu'un candidat pour son nom."""
+    key = norm_name(name)
+    # l'octet de longueur qui précède le nom dans le fichier peut être un caractère imprimable
+    found = {d for n, d in tags
+             if norm_name(n) == key or (n.casefold().endswith(key) and len(n) - len(key) <= 2)}
+    return found.pop() if len(found) == 1 else None
+
+
+def capture_lobby_debug():
+    """Copie le fichier de lobby dans lobby_debug/ pour analyse (et journalise son contenu)."""
+    import shutil
+    dirs = lobby_temp_dirs()
+    if not dirs:
+        log("Lobby : aucun dossier temporaire StarCraft II trouvé")
+        return
+    listing = []
+    for d in dirs:
+        for root, _, names in os.walk(d):
+            listing += [os.path.relpath(os.path.join(root, n), d) for n in names]
+    log(f"Lobby : fichiers temporaires SC2 : {listing[:40]}")
+    files = find_lobby_files()
+    if not files:
+        log("Lobby : aucun fichier .battlelobby récent")
+        return
+    os.makedirs(LOBBY_DEBUG_DIR, exist_ok=True)
+    dst = os.path.join(LOBBY_DEBUG_DIR, time.strftime("%Y%m%d-%H%M%S") + ".battlelobby")
+    try:
+        shutil.copy2(files[0], dst)
+    except OSError as e:
+        log(f"Lobby : copie impossible : {e}")
+        return
+    with open(dst, "rb") as f:
+        data = f.read()
+    toons = sorted({m.decode() for m in re.findall(rb"\d-S2-\d-\d{3,12}", data)})
+    log(f"Lobby : {files[0]} -> {dst} ({len(data)} octets) ; BattleTags {lobby_battletags()} ;"
+        f" toons {toons}")
 
 
 # ==========================================================================
@@ -616,6 +734,10 @@ class GameWatcher(threading.Thread):
                     self.hidden = False
                     log(f"Nouvelle partie détectée (t={t}) : {json.dumps(players, ensure_ascii=False)}")
                     try:
+                        capture_lobby_debug()
+                    except Exception as e:
+                        log(f"Lobby : erreur {e}")
+                    try:
                         scan_replays()  # inclut la partie qui vient de se terminer
                     except Exception as e:
                         log(f"Erreur d'indexation : {e}")
@@ -625,6 +747,104 @@ class GameWatcher(threading.Thread):
                     self.events.put(("hide", None))
             self.last_t = t
             time.sleep(POLL_API_SEC)
+
+
+# ==========================================================================
+# Mise à jour automatique depuis les releases GitHub
+# ==========================================================================
+def parse_version(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or ""))[:3]
+
+
+def cleanup_old_exe():
+    """Supprime l'ancien exe laissé par une mise à jour (verrouillé quelques secondes)."""
+    if not getattr(sys, "frozen", False):
+        return
+    old = sys.executable + ".old"
+    for _ in range(20):
+        if not os.path.exists(old):
+            return
+        try:
+            os.remove(old)
+            log("Mise à jour : ancien exe supprimé")
+            return
+        except OSError:
+            time.sleep(3)
+
+
+def download_update():
+    """Télécharge l'exe de la dernière release si elle est plus récente. Renvoie (version, chemin)."""
+    req = urllib.request.Request(GITHUB_LATEST_URL, headers={
+        "User-Agent": "SC2Scout-updater", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        rel = json.loads(resp.read().decode("utf-8"))
+    tag = rel.get("tag_name", "")
+    if parse_version(tag) <= parse_version(VERSION):
+        return None
+    debug = "debug" in os.path.basename(sys.executable).casefold()
+    asset = next((a for a in rel.get("assets", [])
+                  if a["name"].casefold().endswith(".exe")
+                  and ("debug" in a["name"].casefold()) == debug), None)
+    if not asset:
+        log(f"Mise à jour {tag} : aucun exe correspondant dans la release")
+        return None
+    new = sys.executable + ".new"
+    log(f"Mise à jour : téléchargement de {tag} ({asset['name']})")
+    req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "SC2Scout-updater"})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(new, "wb") as f:
+        while True:
+            chunk = resp.read(1 << 16)
+            if not chunk:
+                break
+            f.write(chunk)
+    if os.path.getsize(new) != asset.get("size", os.path.getsize(new)):
+        os.remove(new)
+        raise OSError("téléchargement incomplet")
+    return tag, new
+
+
+class UpdateWatcher(threading.Thread):
+    """Vérifie les releases GitHub au démarrage puis toutes les 6 h (exe uniquement)."""
+
+    def __init__(self, events):
+        super().__init__(daemon=True)
+        self.events = events
+
+    def run(self):
+        cleanup_old_exe()
+        if not getattr(sys, "frozen", False):
+            return
+        if not _writable(os.path.dirname(sys.executable)):
+            log("Mise à jour automatique impossible : dossier de l'exe non inscriptible")
+            return
+        while True:
+            try:
+                res = download_update()
+                if res:
+                    self.events.put(("update_ready", res))
+                    return
+            except Exception as e:
+                log(f"Vérification des mises à jour impossible : {e}")
+            time.sleep(UPDATE_CHECK_SEC)
+
+
+def apply_update(new):
+    """Remplace l'exe en cours (Windows permet de renommer un exe lancé) et relance."""
+    import subprocess
+    exe = sys.executable
+    old = exe + ".old"
+    if os.path.exists(old):
+        os.remove(old)
+    os.replace(exe, old)
+    try:
+        os.replace(new, exe)
+    except OSError:
+        os.replace(old, exe)
+        raise
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("_PYI", "_MEI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # sinon le nouvel exe réutilise notre dossier temporaire
+    subprocess.Popen([exe], env=env, cwd=os.path.dirname(exe), close_fds=True,
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
 
 
 class ReplayWatcher(threading.Thread):
@@ -1073,6 +1293,8 @@ def render_cards(parent, cards, on_click=None, bg=None):
         head.pack(anchor="w", fill="x")
         widgets.append(head)
         lbl(head, c["name"], 22, "#ffffff").pack(side="left")
+        if c.get("battletag"):
+            lbl(head, c["battletag"], 12, C["dim"], weight="normal").pack(side="left", pady=(8, 0))
         if c.get("race"):
             lbl(head, f"  {c['race'].upper()}", 12, rc).pack(side="left", pady=(8, 0))
 
@@ -1083,6 +1305,12 @@ def render_cards(parent, cards, on_click=None, bg=None):
             lbl(box, text, 13 if sure else 11, "#ffffff" if sure else C["warn"],
                 mbg=C["danger_bg"] if sure else C["panel2"], padx=10 if sure else 0,
                 pady=4 if sure else 2).pack(anchor="w", pady=(6, 0))
+
+        if c.get("multi"):
+            n_acc, race = c["multi"]
+            text = (f"⚠  {n_acc} COMPTES PORTENT CE NOM  ·  PARTIES EN {race.upper()} SEULEMENT" if race
+                    else f"⚠  {n_acc} COMPTES PORTENT CE NOM  ·  HISTORIQUE MÉLANGÉ")
+            lbl(box, text, 10, C["warn"]).pack(anchor="w", pady=(6, 0))
 
         if not c["n"]:
             lbl(box, "JAMAIS AFFRONTÉ", 24, C["dim"]).pack(anchor="w", pady=(10, 0))
@@ -1203,9 +1431,11 @@ class App(tk.Tk):
         if self.launch_at_start.get():
             self.start_sc2()
 
-        GameWatcher(self.events, self.coach).start()
+        self.game_watcher = GameWatcher(self.events, self.coach)
+        self.game_watcher.start()
         ReplayWatcher(self.events).start()
         PulseWatcher(self.events).start()
+        UpdateWatcher(self.events).start()
         self.after(200, self.process_events)
 
     def set_icon(self):
@@ -1855,11 +2085,31 @@ class App(tk.Tk):
                     self.close_overlay()
                 elif kind == "launch":
                     self.lbl_launch.config(text=payload)
+                elif kind == "update_ready":
+                    self.install_update(*payload)
                 elif kind.startswith("bo_"):
                     self.bo_event(kind, payload)
         except queue.Empty:
             pass
         self.after(200, self.process_events)
+
+    def install_update(self, tag, new):
+        # jamais en pleine partie : on attend le retour au menu
+        if self.game_watcher.current is not None:
+            self.after(30000, lambda: self.install_update(tag, new))
+            return
+        log(f"Mise à jour : installation de {tag} et redémarrage")
+        try:
+            apply_update(new)
+        except Exception as e:
+            log(f"Mise à jour : échec de l'installation : {e}")
+            return
+        try:
+            self.speaker.stop()
+        except Exception:
+            pass
+        self.destroy()
+        os._exit(0)
 
     def open_overlay(self, cards):
         self.close_overlay()

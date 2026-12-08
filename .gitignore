@@ -14,3 +14,6 @@ __pycache__/
 dist/
 build/
 *.spec
+
+# diagnostic
+lobby_debug/
