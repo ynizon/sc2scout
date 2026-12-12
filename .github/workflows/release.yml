@@ -1,0 +1,69 @@
+# Construit les deux exes et publie la release GitHub à chaque tag vX.Y.Z (poussé par publish.bat).
+# Les exes installés détectent la nouvelle release et se mettent à jour tout seuls.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag existant à (re)construire, ex. v1.4.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - name: Vérifier que le tag correspond à VERSION
+        shell: pwsh
+        run: |
+          $m = Select-String -Path sc2_scout.py -Pattern '^VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $version = $m.Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:TAG) { throw "Le tag $env:TAG ne correspond pas à VERSION = $version dans sc2_scout.py" }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Dépendances
+        run: pip install pyinstaller sc2reader
+
+      - name: Construction des exes
+        shell: cmd
+        run: build.bat nopause
+
+      - name: Notes de version (message du tag annoté)
+        shell: pwsh
+        run: |
+          $notes = git tag -l --format='%(contents)' $env:TAG
+          if (-not "$notes".Trim()) {
+            $prev = git describe --tags --abbrev=0 "$env:TAG^" 2>$null
+            $range = if ($prev) { "$prev..$env:TAG" } else { $env:TAG }
+            $notes = git log $range --pretty=format:"- %s"
+          }
+          ($notes -join "`n") | Out-File -Encoding utf8 notes.md
+
+      - name: Release GitHub
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:TAG.TrimStart('v')
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG "dist/SC2 Scout.exe" "dist/SC2 Scout (debug).exe" --clobber
+          } else {
+            gh release create $env:TAG "dist/SC2 Scout.exe" "dist/SC2 Scout (debug).exe" --title "SC2 Scout $version" --notes-file notes.md --verify-tag
+          }
+          if ($LASTEXITCODE -ne 0) { throw "échec de la publication de la release" }

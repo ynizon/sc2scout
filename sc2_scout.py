@@ -24,7 +24,7 @@ import tkinter as tk
 import urllib.parse
 import urllib.request
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from tkinter import filedialog, messagebox, ttk
 
 import sc2reader
@@ -61,13 +61,16 @@ API_URL = "http://localhost:6119/game"
 POLL_API_SEC = 1.0
 SCAN_REPLAYS_SEC = 30
 RUSH_SECONDS = 7 * 60          # une partie plus courte = "partie courte" (rush probable)
-VERSION = "1.3.0"                # à incrémenter à chaque nouvelle version
+VERSION = "1.4.0"                # à incrémenter à chaque nouvelle version
 HIDE_OVERLAY_AFTER_SEC = 90    # l'overlay se ferme seul après 90 s de jeu
 RECENT_GAMES = 5
 MIN_GAME_SEC = 30             # ignore les parties abandonnées dès le début
 
 # signalements confirmés par SC2Pulse (tricheurs, griefers)
 PULSE_REPORTS_URL = "https://sc2pulse.nephest.com/sc2/api/character/report/list"
+PULSE_SEARCH_URL = "https://sc2pulse.nephest.com/sc2/api/character/search?term="
+PULSE_MMR_CACHE_SEC = 10 * 60
+SMURF_GAP = 800                 # écart (MMR) entre le meilleur niveau atteint et l'actuel
 GITHUB_LATEST_URL = "https://api.github.com/repos/ynizon/sc2scout/releases/latest"
 UPDATE_CHECK_SEC = 6 * 3600
 PULSE_REFRESH_SEC = 6 * 3600
@@ -222,24 +225,48 @@ def db_connect():
     conn.execute("CREATE TABLE IF NOT EXISTS skipped (path TEXT PRIMARY KEY, reason TEXT)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_players_name ON players(name_norm)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_players_game ON players(game_id)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS openings (
+        game_id INTEGER, toon TEXT, label TEXT, detail TEXT, UNIQUE (game_id, toon))""")
+    # bases créées avant la 1.4.0 : ouvertures à analyser, signature des fichiers à relever
+    for table, col in (("games", "openings INTEGER DEFAULT 0"), ("games", "sig TEXT"),
+                       ("skipped", "sig TEXT")):
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass
     return conn
 
 
-def index_replay(conn, path, toons):
+def file_sig(path):
+    """Taille + date de modification : SC2 réutilise les noms de replays, le chemin ne suffit pas."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return f"{st.st_size}:{int(st.st_mtime)}"
+
+
+def replay_date(r):
+    return r.date.replace(tzinfo=timezone.utc).isoformat() if r.date else None
+
+
+def index_replay(conn, path, toons, openings=True):
     try:
         r = sc2reader.load_replay(path, load_level=2)
     except Exception as e:  # replays corrompus / trop anciens
-        conn.execute("INSERT OR REPLACE INTO skipped VALUES (?, ?)", (path, str(e)[:200]))
+        conn.execute("INSERT OR REPLACE INTO skipped (path, reason, sig) VALUES (?, ?, ?)",
+                     (path, str(e)[:200], file_sig(path)))
         return False
     players = [p for p in r.players if getattr(p, "is_human", True)]
     me = [p for p in players if p.toon_handle in toons]
     if not me:
-        conn.execute("INSERT OR REPLACE INTO skipped VALUES (?, ?)", (path, "not my game"))
+        conn.execute("INSERT OR REPLACE INTO skipped (path, reason, sig) VALUES (?, ?, ?)",
+                     (path, "not my game", file_sig(path)))
         return False
-    date = r.date.replace(tzinfo=timezone.utc).isoformat() if r.date else None
     cur = conn.execute(
-        "INSERT INTO games (path, date, duration, map, game_type, is_ladder) VALUES (?,?,?,?,?,?)",
-        (path, date, int(r.game_length.seconds), r.map_name, r.real_type, int(bool(r.is_ladder))))
+        "INSERT INTO games (path, date, duration, map, game_type, is_ladder, sig) VALUES (?,?,?,?,?,?,?)",
+        (path, replay_date(r), int(r.game_length.seconds), r.map_name, r.real_type,
+         int(bool(r.is_ladder)), file_sig(path)))
     gid = cur.lastrowid
     for p in r.players:
         init = getattr(p, "init_data", None) or {}
@@ -248,6 +275,8 @@ def index_replay(conn, path, toons):
             (gid, p.name, norm_name(p.name), getattr(p, "clan_tag", "") or "",
              getattr(p, "toon_handle", ""), p.team_id, p.play_race, p.result or "Unknown",
              int(p.toon_handle in toons), init.get("scaled_rating") or 0))
+    if openings:  # sinon : laissé à la tâche de fond (première indexation de milliers de replays)
+        index_openings(conn, gid, path, r)
     return True
 
 
@@ -255,22 +284,55 @@ SCAN_LOCK = threading.Lock()
 REPLAY_WAKE = threading.Event()  # réveille l'indexation (ex. : dossier des replays changé)
 
 
-def scan_replays(progress=None):
-    with SCAN_LOCK:
+def scan_replays(progress=None, blocking=True):
+    """Indexe les nouveaux replays. blocking=False : ne fait rien si une indexation est en cours."""
+    if not SCAN_LOCK.acquire(blocking):
+        return None
+    try:
         return _scan_replays(progress)
+    finally:
+        SCAN_LOCK.release()
 
 
 def _scan_replays(progress=None):
     toons = my_toons()
     conn = db_connect()
-    known = {row[0] for row in conn.execute("SELECT path FROM games UNION SELECT path FROM skipped")}
+    games = {r[1]: (r[0], r[2], r[3]) for r in conn.execute(
+        "SELECT id, path, date, sig FROM games WHERE path IS NOT NULL")}
+    skipped = dict(conn.execute("SELECT path, sig FROM skipped").fetchall())
     files = []
     for d in account_dirs():
         files += glob.glob(os.path.join(d, "Replays", "Multiplayer", "*.SC2Replay"))
-    todo = [f for f in files if f not in known]
+    todo, checked = [], 0
+    for f in files:
+        sig = file_sig(f)
+        if sig is None:
+            continue
+        if f in games:
+            gid, date, old = games[f]
+            if old == sig:
+                continue
+            # signature inconnue (base d'avant la 1.4.0) ou fichier modifié : même partie ?
+            try:
+                same = replay_date(sc2reader.load_replay(f, load_level=1)) == date
+            except Exception:
+                same = True  # illisible : on garde l'existant
+            if same:
+                conn.execute("UPDATE games SET sig = ? WHERE id = ?", (sig, gid))
+            else:  # le nom a été réutilisé : l'ancienne partie reste dans l'historique, sans fichier
+                conn.execute("UPDATE games SET path = NULL, openings = 1 WHERE id = ?", (gid,))
+                todo.append(f)
+            checked += 1
+            if checked % 500 == 0:
+                conn.commit()
+                if progress:
+                    progress(f"Vérification des replays… {checked}")
+        elif f not in skipped or skipped[f] != sig:
+            todo.append(f)
+    conn.commit()
     added = 0
     for i, f in enumerate(todo, 1):
-        if index_replay(conn, f, toons):
+        if index_replay(conn, f, toons, openings=len(todo) <= 20):
             added += 1
         if i % 50 == 0:
             conn.commit()
@@ -370,6 +432,323 @@ def cheat_flag(name):
 
 
 # ==========================================================================
+# MMR 1v1 (SC2Pulse)
+# ==========================================================================
+_MMR_CACHE = {}  # terme de recherche -> (horodatage, résultats)
+
+
+def pulse_search(term):
+    """Recherche SC2Pulse (nom, BattleTag ou lien de profil) : personnages et stats 1v1."""
+    hit = _MMR_CACHE.get(term)
+    if hit and time.time() - hit[0] < PULSE_MMR_CACHE_SEC:
+        return hit[1]
+    req = urllib.request.Request(PULSE_SEARCH_URL + urllib.parse.quote(term),
+                                 headers={"User-Agent": "SC2 Scout"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8")) or []
+    _MMR_CACHE[term] = (time.time(), data)
+    return data
+
+
+def _pulse_rating(entry):
+    """(MMR, saison précédente ?) d'un résultat SC2Pulse, ou None s'il n'est pas classé."""
+    for key, old in (("currentStats", False), ("previousStats", True)):
+        rating = (entry.get(key) or {}).get("rating")
+        if rating:
+            return int(rating), old
+    return None
+
+
+def opponent_mmr(name, race=None, battletag=None, toon=None):
+    """MMR 1v1 d'un adversaire selon SC2Pulse.
+
+    Renvoie {"lo", "hi", "old", "sure", "n", "pro", "team", "peak"} ou None :
+    - toon connu (déjà affronté) : compte exact, sure=True ;
+    - sinon recherche par nom (et BattleTag s'il est connu), limitée à mes régions ;
+      plusieurs homonymes -> fourchette lo..hi sur n comptes."""
+    if toon and TOON_RE.match(toon):
+        region, _, realm, bnet = toon.split("-")
+        for e in pulse_search(f"https://starcraft2.blizzard.com/profile/{region}/{realm}/{bnet}"):
+            ch = (e.get("members") or {}).get("character") or {}
+            if str(ch.get("battlenetId")) == bnet and str(ch.get("realm")) == realm:
+                r = _pulse_rating(e)
+                return r and dict(_pulse_profile(e), lo=r[0], hi=r[0], old=r[1], sure=True, n=1)
+    key = norm_name(name)
+    if not key:
+        return None
+    disc = (battletag or "").lstrip("#")
+    plain = CLAN_RE.sub("", name).strip()
+    regions = {int(t.split("-")[0]) for t in my_toons()}
+
+    def candidates(term, need_disc):
+        out = []
+        for e in pulse_search(term):
+            m = e.get("members") or {}
+            ch = m.get("character") or {}
+            acc = m.get("account") or {}
+            if (ch.get("tag") or "").casefold() != key:
+                continue
+            if regions and PULSE_REGIONS.get(ch.get("region")) not in regions:
+                continue
+            if need_disc and disc not in (str(ch.get("discriminator")),
+                                          str(acc.get("discriminator"))):
+                continue
+            r = _pulse_rating(e)
+            if r:
+                out.append((r, m.get("raceGames") or {}, e))
+        return out
+
+    found = candidates(plain, bool(disc))
+    if disc and not found:  # le discriminant est peut-être celui du BattleTag du compte
+        found = candidates(f"{plain}#{disc}", False)
+    if not found and disc:  # discriminant introuvable : on retombe sur les homonymes
+        disc = ""
+        found = candidates(plain, False)
+    rk = race_key(race)
+    if rk and len(found) > 1:  # homonymes : on garde ceux qui jouent surtout cette race
+        same = [f for f in found if f[1] and race_key(max(f[1], key=f[1].get)) == rk]
+        found = same or found
+    if not found:
+        return None
+    vals = [f[0][0] for f in found]
+    profile = _pulse_profile(found[0][2]) if len(found) == 1 else {}
+    return dict(profile, lo=min(vals), hi=max(vals), old=all(f[0][1] for f in found),
+                sure=bool(disc) and len(found) == 1, n=len(found))
+
+
+def _pulse_profile(entry):
+    """Joueur pro (pseudo, équipe) et meilleur MMR 1v1 atteint, d'après un résultat SC2Pulse."""
+    m = entry.get("members") or {}
+    return {"pro": m.get("proNickname"), "team": m.get("proTeam"), "peak": entry.get("ratingMax")}
+
+
+def smurf_hint(mmr):
+    """Texte d'alerte si le compte a déjà joué bien plus haut (smurf ou compte en chute)."""
+    if not mmr or mmr.get("n") != 1 or not mmr.get("peak"):
+        return None
+    if mmr["peak"] - mmr["lo"] >= SMURF_GAP:
+        return f"pic à {mmr['peak']} (actuellement {mmr['lo']})"
+    return None
+
+
+def enrich_card(card):
+    """Copie de la carte complétée en tâche de fond : MMR 1v1 (clé "mmr" : dict ou None)
+    et ouvertures habituelles (clé "openings" : dict ou None)."""
+    try:
+        mmr = opponent_mmr(card.get("lookup") or card["name"], card.get("race"),
+                           card.get("battletag"), card.get("toon"))
+    except Exception as e:
+        log(f"SC2Pulse : MMR de {card['name']} indisponible : {e}")
+        mmr = None
+    try:
+        openings = opponent_openings(card.get("lookup") or card["name"], card.get("race"),
+                                     card.get("toon"))
+    except Exception as e:
+        log(f"Ouvertures de {card['name']} indisponibles : {e}")
+        openings = None
+    return dict(card, mmr=mmr, openings=openings)
+
+
+# ==========================================================================
+# Ouvertures (build order de l'adversaire, d'après tes replays)
+# ==========================================================================
+FRAMES_PER_SEC = 22.4                  # temps réel (horloge du jeu en LotV)
+OPENING_SEC = 270                      # on n'analyse que les 4:30 premières minutes
+TOWN_HALLS = ("CommandCenter", "Nexus", "Hatchery")
+OPENING_ABBR = {
+    "Barracks": "Rax", "CommandCenter": "CC", "Factory": "Factory", "Starport": "Starport",
+    "Bunker": "Bunker", "EngineeringBay": "Ebay", "Refinery": "Gas", "Assimilator": "Gas",
+    "Extractor": "Gas", "Gateway": "Gate", "Nexus": "Nexus", "CyberneticsCore": "Cyber",
+    "Forge": "Forge", "PhotonCannon": "Cannon", "ShieldBattery": "Battery", "Stargate": "Stargate",
+    "RoboticsFacility": "Robo", "TwilightCouncil": "Twilight", "DarkShrine": "DT shrine",
+    "Hatchery": "Hatch", "SpawningPool": "Pool", "RoachWarren": "Roach warren",
+    "BanelingNest": "Bane nest", "EvolutionChamber": "Evo", "SpineCrawler": "Spine",
+}
+PROXY_TYPES = ("Barracks", "Factory", "Starport", "Gateway", "Stargate", "RoboticsFacility",
+               "Hatchery")
+
+
+def read_opening_events(path, max_sec=OPENING_SEC):
+    """Début du replay, décodé à la main (10 à 20 fois plus rapide que sc2reader complet).
+
+    Renvoie [(frame, type, unité, joueur, x, y)] : type 1 = unité née, 6 = construction lancée."""
+    import mpyq
+    from sc2reader.decoders import BitPackedDecoder
+    data = mpyq.MPQArchive(path).read_file("replay.tracker.events")
+    if not data:
+        return []
+    dec = BitPackedDecoder(data)
+    frame, out, max_frame = 0, [], max_sec * FRAMES_PER_SEC
+    while not dec.done():
+        dec._buffer.read(3)
+        frame += dec.read_vint()
+        dec._buffer.read(1)
+        etype = dec.read_vint()
+        ev = dec.read_struct()
+        if frame > max_frame:
+            break
+        if etype in (1, 6):
+            out.append((frame, etype, ev[2].decode("utf8", "replace"), ev[3], ev[5], ev[6]))
+    return out
+
+
+def classify_opening(race, pid, events, main, enemy_mains):
+    """(étiquette, détail) de l'ouverture d'un joueur, ex. ("Hatch first · Roach",
+    "Hatch 0:52 · Gas 1:00 · Pool 1:10 · Roach warren 2:40")."""
+    builds = [(f / FRAMES_PER_SEC, n, x, y) for f, et, n, p, x, y in events
+              if et == 6 and p == pid and n in OPENING_ABBR]
+    units = [(f / FRAMES_PER_SEC, n) for f, et, n, p, x, y in events if et == 1 and p == pid and f]
+
+    def proxied(x, y):  # plus près d'une base adverse que de la sienne
+        if not main or not enemy_mains:
+            return False
+        d = lambda a: (a[0] - x) ** 2 + (a[1] - y) ** 2
+        return min(d(e) for e in enemy_mains) < d(main)
+
+    def times(name, before=OPENING_SEC):
+        return [t for t, n, _, _ in builds if n == name and t <= before]
+
+    def first(name, before=OPENING_SEC):
+        return next(iter(times(name, before)), None)
+
+    proxies = Counter(n for t, n, x, y in builds if t <= 180 and n in PROXY_TYPES and proxied(x, y))
+    tags = []
+    rk = race_key(race)
+    if proxies:
+        tags.append("Proxy " + " + ".join(
+            f"{c} {OPENING_ABBR[n].lower()}" if c > 1 else OPENING_ABBR[n].lower()
+            for n, c in proxies.most_common()))
+    if rk == "terr":
+        cc, rax = first("CommandCenter"), times("Barracks")
+        if not proxies:
+            if any(n == "Bunker" and t <= 240 and proxied(x, y) for t, n, x, y in builds):
+                tags.append("Bunker rush")
+            elif cc is not None and (not rax or cc < rax[0]):
+                tags.append("CC first")
+            elif cc is not None and cc <= 165:
+                tags.append("Rax expand")
+            elif cc is None:
+                n = len(times("Barracks", 240))
+                tags.append(f"1 base · {n} rax" if n >= 2 else "1 base")
+            else:
+                tags.append("Expand tardive")
+        if any(n == "Reaper" and t <= 150 for t, n in units):
+            tags.append("Reaper")
+        tech = min(((first(n, 210), OPENING_ABBR[n]) for n in ("Factory", "Starport")
+                    if first(n, 210) is not None), default=None)
+        if tech and cc is None:
+            tags.append(tech[1])
+    elif rk == "prot":
+        nexus, gate = first("Nexus"), first("Gateway")
+        if not proxies:
+            if any(n == "PhotonCannon" and t <= 240 and proxied(x, y) for t, n, x, y in builds):
+                tags.append("Cannon rush")
+            elif nexus is not None and (gate is None or nexus < gate):
+                tags.append("Nexus first")
+            elif nexus is not None and nexus <= 180:
+                tags.append("Gate expand")
+            elif nexus is None:
+                n = len(times("Gateway", 240))
+                tags.append(f"1 base · {n} gate" if n >= 2 else "1 base")
+            else:
+                tags.append("Expand tardive")
+        tech = min(((first(n), lbl) for n, lbl in (("Stargate", "Stargate"),
+                    ("RoboticsFacility", "Robo"), ("TwilightCouncil", "Twilight"),
+                    ("DarkShrine", "DT")) if first(n) is not None), default=None)
+        if tech:
+            tags.append(tech[1])
+    elif rk == "zerg":
+        hatch, pool = first("Hatchery"), first("SpawningPool")
+        if not proxies:
+            if pool is not None and pool <= 35:
+                tags.append("12 pool")
+            elif pool is not None and (hatch is None or pool < hatch):
+                tags.append("Pool first")
+            elif hatch is not None:
+                tags.append("Hatch first")
+            if hatch is None and pool is not None:
+                tags.append("1 base")
+        if first("RoachWarren", 210) is not None:
+            tags.append("Roach")
+        if first("BanelingNest", 210) is not None:
+            tags.append("Banes")
+        if sum(1 for t, n in units if n == "Zergling" and t <= 150) >= 8:
+            tags.append("Lings")
+    detail = " · ".join(f"{OPENING_ABBR[n]} {fmt_dur(t)}" for t, n, _, _ in builds[:6])
+    return " · ".join(tags), detail
+
+
+def index_openings(conn, gid, path, replay=None):
+    """Analyse et enregistre l'ouverture de chaque joueur d'une partie (une seule fois)."""
+    try:
+        r = replay or sc2reader.load_replay(path, load_level=2)
+        humans = [p for p in r.players if getattr(p, "is_human", True)]
+        if replay is None:  # SC2 réutilise les noms de fichiers : est-ce bien la même partie ?
+            known = {t for (t,) in conn.execute("SELECT toon FROM players WHERE game_id = ?", (gid,))}
+            if {getattr(p, "toon_handle", "") for p in humans} - known:
+                raise FileNotFoundError("le fichier contient désormais une autre partie")
+        events = read_opening_events(path)
+        mains = {p: (x, y) for f, et, n, p, x, y in events if et == 1 and f == 0 and n in TOWN_HALLS}
+        for p in humans:
+            enemies = [mains[q.pid] for q in humans if q.team_id != p.team_id and q.pid in mains]
+            label, detail = classify_opening(p.play_race, p.pid, events, mains.get(p.pid), enemies)
+            conn.execute("INSERT OR REPLACE INTO openings VALUES (?,?,?,?)",
+                         (gid, getattr(p, "toon_handle", ""), label, detail))
+    except FileNotFoundError:  # replay supprimé ou nom de fichier réutilisé : fréquent, sans intérêt
+        pass
+    except Exception as e:  # replay illisible : on ne réessaie pas
+        log(f"Ouverture non analysée ({os.path.basename(path)}) : {e}")
+    conn.execute("UPDATE games SET openings = 1 WHERE id = ?", (gid,))
+
+
+def backfill_openings(budget_sec=3.0):
+    """Analyse les ouvertures des parties déjà indexées, des plus récentes aux plus anciennes.
+    Renvoie True s'il en reste."""
+    with SCAN_LOCK:
+        conn = db_connect()
+        rows = conn.execute("""SELECT id, path FROM games WHERE openings = 0 AND path IS NOT NULL
+                               ORDER BY date DESC LIMIT 100""").fetchall()
+        start = time.time()
+        for gid, path in rows:
+            index_openings(conn, gid, path)
+            if time.time() - start > budget_sec:
+                break
+        conn.commit()
+        left = conn.execute("SELECT COUNT(*) FROM games WHERE openings = 0").fetchone()[0]
+        conn.close()
+    return left > 0
+
+
+def opponent_openings(name, race=None, toon=None):
+    """Ouvertures de l'adversaire contre moi : {"top": [(étiquette, nb)], "n", "last"} ou None.
+
+    toon : son compte s'il est connu ; race : ne garde que les parties dans cette race."""
+    conn = db_connect()
+    rows = conn.execute("""
+        SELECT g.id, g.path, g.openings, p.toon, p.race, o.label, o.detail
+        FROM players p
+        JOIN games g ON g.id = p.game_id
+        JOIN players me ON me.game_id = p.game_id AND me.is_me = 1 AND me.team != p.team
+        LEFT JOIN openings o ON o.game_id = p.game_id AND o.toon = p.toon
+        WHERE p.name_norm = ? AND p.is_me = 0 AND g.duration >= ?
+        ORDER BY g.date DESC""", (norm_name(name), MIN_GAME_SEC)).fetchall()
+    rk = race_key(race)
+    rows = [r for r in rows if (not toon or r[3] == toon) and (not rk or race_key(r[4]) == rk)][:15]
+    todo = [r for r in rows if not r[2]]
+    if todo:  # parties pas encore analysées par la tâche de fond : on le fait tout de suite
+        for r in todo:
+            index_openings(conn, r[0], r[1])
+        conn.commit()
+        conn.close()
+        return opponent_openings(name, race, toon)  # elles sont maintenant marquées analysées
+    conn.close()
+    found = [(r[5], r[6]) for r in rows if r[5]]
+    if not found:
+        return None
+    return {"top": Counter(l for l, _ in found).most_common(3), "n": len(found), "last": found[0][1]}
+
+
+# ==========================================================================
 # Statistiques
 # ==========================================================================
 def my_names():
@@ -430,6 +809,35 @@ def player_stats(name, race=None):
         "vs": summarize([g for g in games if g["opponent"]]),
         "with": summarize([g for g in games if not g["opponent"]]),
     }
+
+
+def day_summary(now=None):
+    """Bilan du jour (depuis 5 h) : « 5V 3D · MMR 4V4 3912 (+62) ».
+
+    Le MMR vient des replays : celui du début de ta dernière partie classée, comparé à celui de
+    ta première partie du jour dans le même mode (le plus joué aujourd'hui)."""
+    now = now or datetime.now().astimezone()
+    start = now.replace(hour=5, minute=0, second=0, microsecond=0)
+    if now < start:
+        start -= timedelta(days=1)
+    conn = db_connect()
+    rows = conn.execute("""
+        SELECT g.date, g.game_type, g.is_ladder, me.result, me.mmr FROM games g
+        JOIN players me ON me.game_id = g.id AND me.is_me = 1
+        WHERE g.duration >= ? ORDER BY g.date""", (MIN_GAME_SEC,)).fetchall()
+    conn.close()
+    today = [r for r in rows if r[0] and datetime.fromisoformat(r[0]) >= start]
+    if not today:
+        return "aucune partie aujourd'hui"
+    wins = sum(1 for r in today if r[3] == "Win")
+    text = f"{wins}V {len(today) - wins}D"
+    ladder = [r for r in today if r[2] and r[4]]
+    if ladder:
+        queue = Counter(r[1] for r in ladder).most_common(1)[0][0]
+        mmrs = [r[4] for r in ladder if r[1] == queue]
+        delta = mmrs[-1] - mmrs[0]
+        text += f" · MMR {queue.upper()} {mmrs[-1]}" + (f" ({delta:+d})" if len(mmrs) > 1 else "")
+    return text
 
 
 def fold_name(name):
@@ -502,6 +910,9 @@ def opponent_card(name, race_now=None, battletag=None):
         card["multi"] = (stats["vs_toons"] if not filtered else player_stats(name)["vs_toons"],
                          race_now if filtered else None)
     vs = stats["vs"]
+    card["lookup"] = name
+    if vs and stats["vs_toons"] == 1:  # compte déjà affronté et sans ambiguïté
+        card["toon"] = vs["recent"][0]["toon"]
     if vs:
         card.update(n=vs["n"], wins=vs["wins"], losses=vs["losses"], avg=vs["avg"],
                     rush=vs["short"] >= 2 and vs["short"] / vs["n"] >= 0.4)
@@ -738,7 +1149,9 @@ class GameWatcher(threading.Thread):
                     except Exception as e:
                         log(f"Lobby : erreur {e}")
                     try:
-                        scan_replays()  # inclut la partie qui vient de se terminer
+                        # inclut la partie qui vient de se terminer ; sans attendre une indexation
+                        # déjà en cours (première vérification des replays : jusqu'à 2 min)
+                        scan_replays(blocking=False)
                     except Exception as e:
                         log(f"Erreur d'indexation : {e}")
                     self.events.put(("game", players))
@@ -859,9 +1272,17 @@ class ReplayWatcher(threading.Thread):
                 if added:
                     log(f"{added} replay(s) ajouté(s), {total} au total")
                 self.events.put(("status_db", f"{total} parties indexées"))
+                self.events.put(("status_day", day_summary()))
             except Exception as e:
                 log(f"Erreur d'indexation : {e}")
-            REPLAY_WAKE.wait(SCAN_REPLAYS_SEC)
+            # ouvertures des anciennes parties, par petits lots (sans bloquer l'indexation en partie)
+            until = time.time() + SCAN_REPLAYS_SEC
+            try:
+                while time.time() < until and not REPLAY_WAKE.is_set() and backfill_openings():
+                    time.sleep(0.3)
+            except Exception as e:
+                log(f"Erreur d'analyse des ouvertures : {e}")
+            REPLAY_WAKE.wait(max(0, until - time.time()))
             REPLAY_WAKE.clear()
 
 
@@ -1298,6 +1719,39 @@ def render_cards(parent, cards, on_click=None, bg=None):
         if c.get("race"):
             lbl(head, f"  {c['race'].upper()}", 12, rc).pack(side="left", pady=(8, 0))
 
+        mrow = tk.Frame(box, bg=C["panel2"])
+        mrow.pack(anchor="w", pady=(2, 0))
+        widgets.append(mrow)
+        lbl(mrow, "MMR 1V1", 10, C["dim"]).pack(side="left", pady=(4, 0))
+        if "mmr" not in c:
+            lbl(mrow, "  …", 13, C["dim"]).pack(side="left")
+        elif not c["mmr"]:
+            lbl(mrow, "  NON CLASSÉ / INTROUVABLE", 10, C["dim"], weight="normal").pack(
+                side="left", pady=(4, 0))
+        else:
+            m = c["mmr"]
+            val = f"{m['lo']}" if m["lo"] == m["hi"] else f"{m['lo']} – {m['hi']}"
+            lbl(mrow, ("  " if m["sure"] or m["n"] > 1 else "  ~") + val, 15, C["accent"]).pack(
+                side="left")
+            notes = []
+            if m["n"] > 1:
+                notes.append(f"{m['n']} comptes homonymes")
+            elif not m["sure"]:
+                notes.append("d'après le pseudo")
+            if m["old"]:
+                notes.append("saison précédente")
+            if notes:
+                lbl(mrow, "  " + " · ".join(notes), 9, C["dim"], weight="normal").pack(
+                    side="left", pady=(5, 0))
+            if m.get("pro"):
+                team = f" ({m['team']})" if m.get("team") else ""
+                lbl(box, f"★  JOUEUR PRO : {m['pro']}{team}" + ("" if m["sure"] else "  (à vérifier)"),
+                    12, C["gold"]).pack(anchor="w", pady=(4, 0))
+            hint = smurf_hint(m)
+            if hint:
+                lbl(box, f"⚠  SMURF OU COMPTE EN CHUTE  ·  {hint}", 11, C["warn"]).pack(
+                    anchor="w", pady=(4, 0))
+
         if c.get("cheat"):
             kind, sure = c["cheat"]
             text = (f"⛔  {kind} CONFIRMÉ  ·  SC2PULSE" if sure
@@ -1334,6 +1788,15 @@ def render_cards(parent, cards, on_click=None, bg=None):
         lbl(box, info, 10, C["dim"], weight="normal").pack(anchor="w")
         if c["rush"]:
             lbl(box, "⚠  RUSH PROBABLE", 14, C["warn"]).pack(anchor="w", pady=(6, 0))
+        op = c.get("openings")
+        if op:
+            orow = tk.Frame(box, bg=C["panel2"])
+            orow.pack(anchor="w", pady=(8, 0))
+            widgets.append(orow)
+            lbl(orow, "OUVERTURES", 10, C["dim"]).pack(side="left", pady=(3, 0))
+            top = "   ".join(f"{label} ×{n}" if op["n"] > 1 else label for label, n in op["top"])
+            lbl(orow, "  " + top, 12, C["gold"]).pack(side="left")
+            lbl(box, f"dernière : {op['last']}", 9, C["dim"], weight="normal").pack(anchor="w")
     if on_click:
         for w in widgets + [parent]:
             w.bind("<Button-1>", lambda e: on_click())
@@ -1351,6 +1814,9 @@ class App(tk.Tk):
         self.configure(bg=C["bg"])
         self.events = queue.Queue()
         self.overlay = None
+        self.overlay_body = None
+        self.overlay_seq = 0
+        self.cards_seq = 0
 
         # --- bandeau supérieur
         top = tk.Frame(self, bg=C["bg"])
@@ -1361,6 +1827,7 @@ class App(tk.Tk):
         self.lbl_api = self.make_chip(chips, "SC2", "…")
         self.lbl_db = self.make_chip(chips, "REPLAYS", "…")
         self.lbl_pulse = self.make_chip(chips, "SC2PULSE", "…")
+        self.lbl_day = self.make_chip(chips, "AUJOURD'HUI", "…")
         for w in [self.lbl_db, self.lbl_db.master] + list(self.lbl_db.master.winfo_children()):
             w.config(cursor="hand2")
             w.bind("<Button-1>", lambda e: self.change_replays_dir())
@@ -1635,7 +2102,30 @@ class App(tk.Tk):
                 hint = f"Aucun adversaire ressemblant à « {name} »"
         self.search_hint.config(text=hint or "Historique de tes parties contre ce joueur",
                                 fg=COLORS["warn"] if hint else COLORS["dim"])
-        render_cards(self.panel, [opponent_card(name)])
+        self.show_cards([opponent_card(name)])
+
+    def show_cards(self, cards, overlay=False):
+        """Affiche les cartes tout de suite, puis complète leur MMR 1v1 (SC2Pulse) en tâche de fond."""
+        self.cards_seq += 1
+        seq = self.cards_seq
+        render_cards(self.panel, cards)
+        if overlay:
+            self.open_overlay(cards)
+            self.overlay_seq = seq
+
+        def work():
+            self.events.put(("mmr", (seq, [enrich_card(c) for c in cards])))
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_mmr(self, seq, cards):
+        if seq == self.cards_seq:
+            render_cards(self.panel, cards)
+        if seq == self.overlay_seq and self.overlay is not None:
+            render_cards(self.overlay_body, cards, on_click=self.close_overlay)
+            ov = self.overlay
+            ov.update_idletasks()
+            x = (ov.winfo_screenwidth() - ov.winfo_reqwidth()) // 2
+            ov.geometry(f"+{x}+20")
 
     # --- suggestions sous le champ de recherche
     def on_entry_key(self, event):
@@ -2076,11 +2566,12 @@ class App(tk.Tk):
                     self.set_chip(self.lbl_db, payload, True)
                 elif kind == "status_pulse":
                     self.set_chip(self.lbl_pulse, payload, True)
+                elif kind == "status_day":
+                    self.set_chip(self.lbl_day, payload)
                 elif kind == "game":
-                    cards = game_cards(payload)
-                    render_cards(self.panel, cards)
-                    if self.show_overlay.get():
-                        self.open_overlay(cards)
+                    self.show_cards(game_cards(payload), overlay=self.show_overlay.get())
+                elif kind == "mmr":
+                    self.show_mmr(*payload)
                 elif kind == "hide":
                     self.close_overlay()
                 elif kind == "launch":
@@ -2133,6 +2624,8 @@ class App(tk.Tk):
         x = (ov.winfo_screenwidth() - ov.winfo_reqwidth()) // 2
         ov.geometry(f"+{x}+20")
         self.overlay = ov
+        self.overlay_body = body
+        self.overlay_seq = 0
         self.overlay_prev_fg = self.foreground_window()
         self.make_no_activate(ov)
         self.restore_foreground()

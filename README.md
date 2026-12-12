@@ -17,6 +17,11 @@ Il propose aussi un coach vocal de build orders (builds issus de [Spawning Tool]
 - Option pour lancer StarCraft II au démarrage de SC2 Scout
 - Adversaires au pseudo « code-barres » (`iiiiiiii`) : avertissement quand plusieurs comptes portent le même nom, historique filtré sur la race jouée
 - Mise à jour automatique : l'exe télécharge la dernière release GitHub et redémarre (jamais pendant une partie)
+- MMR 1v1 de chaque adversaire (SC2Pulse), avec badge **joueur pro** et alerte **smurf / compte en chute**
+  quand son meilleur MMR dépasse largement l'actuel
+- **Ouvertures habituelles** de l'adversaire contre toi (Hatch first, Proxy 2 rax, Gate expand · Stargate…),
+  détectées dans les 4:30 premières minutes de tes replays
+- Bilan du jour (depuis 5 h) : victoires / défaites et évolution du MMR dans ton mode le plus joué
 
 ## Installation (exécutable Windows — recommandé)
 
@@ -47,6 +52,22 @@ build.bat
 ```
 
 Les exes sont générés dans `dist\` : `SC2 Scout.exe` (fenêtré) et `SC2 Scout (debug).exe` (avec console).
+
+### Publier une version
+
+Les exes sont construits par GitHub Actions (`.github/workflows/release.yml`) à chaque tag `vX.Y.Z` poussé.
+
+1. Incrémente `VERSION` dans `sc2_scout.py` (les exes installés ne se mettent à jour que si le tag est plus récent).
+2. Lance `publish.bat` (prérequis : [GitHub CLI](https://cli.github.com/) connecté, `gh auth login`) :
+
+```bat
+publish.bat -Message "MMR 1v1 des adversaires"
+```
+
+Le script commit et pousse sur `main`, crée le tag annoté `vX.Y.Z` (son message sert de notes de version : par défaut
+les messages de commit depuis la release précédente, ou `-Notes "…"` / `-NotesFile notes.md`), le pousse, puis
+suit la construction sur GitHub jusqu'à la création de la release (`-NoWait` pour ne pas attendre).
+Une release peut aussi être reconstruite depuis l'onglet *Actions* (« Run workflow » avec le tag).
 
 ## Configuration de StarCraft II
 
