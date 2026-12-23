@@ -21,6 +21,10 @@ Il propose aussi un coach vocal de build orders (builds issus de [Spawning Tool]
   quand son meilleur MMR dépasse largement l'actuel
 - **Ouvertures habituelles** de l'adversaire contre toi (Hatch first, Proxy 2 rax, Gate expand · Stargate…),
   détectées dans les 4:30 premières minutes de tes replays
+- Demande de ressources aux alliés (option désactivée par défaut) : la touche `-` demande 500 de minerai et `+`
+  250 de gaz via le panneau d'échange (double flèche en haut à droite). Montants et valeur d'un clic modifiables
+  dans *Réglages*. En équipe, ces touches ne règlent plus la vitesse du jeu.
+  C'est une macro : son usage est à tes risques vis-à-vis des règles de Blizzard
 - Bilan du jour (depuis 5 h) : victoires / défaites et évolution du MMR dans ton mode le plus joué
 
 ## Installation (exécutable Windows — recommandé)

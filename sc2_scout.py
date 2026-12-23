@@ -61,7 +61,7 @@ API_URL = "http://localhost:6119/game"
 POLL_API_SEC = 1.0
 SCAN_REPLAYS_SEC = 30
 RUSH_SECONDS = 7 * 60          # une partie plus courte = "partie courte" (rush probable)
-VERSION = "1.4.0"                # à incrémenter à chaque nouvelle version
+VERSION = "1.5.3"                # à incrémenter à chaque nouvelle version
 HIDE_OVERLAY_AFTER_SEC = 90    # l'overlay se ferme seul après 90 s de jeu
 RECENT_GAMES = 5
 MIN_GAME_SEC = 30             # ignore les parties abandonnées dès le début
@@ -1802,6 +1802,301 @@ def render_cards(parent, cards, on_click=None, bg=None):
             w.bind("<Button-1>", lambda e: on_click())
 
 
+# ==========================================================================
+# Demande de ressources aux alliés (touches - et +)
+# ==========================================================================
+# touche -> pavé numérique ou rangée principale. Le « - » de la rangée AZERTY est la touche 6
+# (groupe de contrôle) : elle n'est volontairement pas prise en compte.
+REQUEST_KEYS = {"minerals": (0x6D, 0xBD), "gas": (0x6B, 0xBB)}  # VK_SUBTRACT/OEM_MINUS, VK_ADD/OEM_PLUS
+# Panneau d'échange de SC2, en pixels pour une image haute de 1080 : (distance au bord droit, y).
+# L'interface est ancrée à droite et proportionnelle à la hauteur.
+TRADE_ICON = (58, 21)                             # double flèche qui ouvre / ferme le panneau
+TRADE_ARROW = {"minerals": (311, 157), "gas": (194, 157)}  # flèche « plus » de la première ligne
+TRADE_LESS = {"minerals": (311, 177), "gas": (194, 177)}   # flèche « moins »
+TRADE_FIELD = {"minerals": (402, 328), "gas": (285, 211)}  # montant affiché : gauche, droite
+TRADE_SEND = (121, 167)                           # bouton Envoyer / Requête de la première ligne
+TRADE_CLOSE = (147, 301)                          # bouton Fermer (panneau avec un seul allié)
+TRADE_ROW = 57                                    # écart entre deux lignes
+TRADE_BOX = (320, 303, 146, 188)                  # cadre des flèches minerai : gauche, droite, haut, bas
+REQUEST_DEFAULTS = {"enabled": False, "minerals": 500, "gas": 250, "step": 50}
+REQUEST_MAX = 5000
+
+
+def clean_request_settings(raw):
+    """Réglages valides quoi que contienne config.json ou la saisie."""
+    raw = raw if isinstance(raw, dict) else {}
+    out = {"enabled": raw.get("enabled") is True}
+    for key, low in (("minerals", 0), ("gas", 0), ("step", 10)):
+        try:
+            out[key] = min(REQUEST_MAX, max(low, int(raw.get(key))))
+        except (TypeError, ValueError):
+            out[key] = REQUEST_DEFAULTS[key]
+    return out
+
+
+def request_clicks(amount, step):
+    """Nombre de clics pour demander au moins « amount »."""
+    return -(-amount // step)
+
+
+class ResourceRequester(threading.Thread):
+    """Pendant une partie en équipe, une touche remplit la ligne « Demander » du panneau d'échange de SC2 :
+    double flèche en haut à droite, flèches de montant, Requête, puis fermeture. La ligne « Demander » est la
+    dernière, après une ligne par allié : on la repère à l'écran, ce qui confirme aussi que le panneau est ouvert.
+    Les touches sont réservées auprès de Windows (RegisterHotKey) pour que SC2 ne les reçoive pas : il s'en
+    sert pour la vitesse du jeu. Elles ne le sont que quand elles servent, et rendues aussitôt après."""
+
+    def __init__(self, events, in_team_game, settings):
+        super().__init__(daemon=True)
+        import ctypes
+        from ctypes import wintypes
+        self.ct, self.wt = ctypes, wintypes
+        self.u32 = ctypes.WinDLL("user32")
+        self.k32 = ctypes.WinDLL("kernel32")
+        self.gdi = ctypes.WinDLL("gdi32")
+        H, I = wintypes.HANDLE, ctypes.c_int
+        for fn, res, args in (
+                (self.u32.GetDC, H, [H]), (self.u32.ReleaseDC, I, [H, H]),
+                (self.gdi.CreateCompatibleDC, H, [H]), (self.gdi.CreateCompatibleBitmap, H, [H, I, I]),
+                (self.gdi.SelectObject, H, [H, H]), (self.gdi.DeleteObject, I, [H]), (self.gdi.DeleteDC, I, [H]),
+                (self.gdi.BitBlt, I, [H, I, I, I, I, H, I, I, wintypes.DWORD]),
+                (self.gdi.GetDIBits, I, [H, H, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                                         ctypes.c_void_p, wintypes.UINT])):
+            fn.restype, fn.argtypes = res, args
+        self.u32.GetForegroundWindow.restype = wintypes.HWND
+        self.u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        self.u32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        self.u32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        self.u32.GetAsyncKeyState.restype = ctypes.c_short
+        self.k32.OpenProcess.restype = wintypes.HANDLE
+        self.k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        self.k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.events = events
+        self.in_team_game = in_team_game
+        self.last_clicks = {k: 0 for k in REQUEST_KEYS}
+        self.settings = settings  # remplacé en bloc par l'interface
+
+    def down(self, vk):
+        return bool(self.u32.GetAsyncKeyState(vk) & 0x8000)
+
+    def sc2_window(self):
+        """Fenêtre de SC2 si elle est au premier plan, sinon None."""
+        hwnd = self.u32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = self.wt.DWORD()
+        self.u32.GetWindowThreadProcessId(hwnd, self.ct.byref(pid))
+        h = self.k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            buf = self.ct.create_unicode_buffer(1024)
+            size = self.wt.DWORD(len(buf))
+            ok = self.k32.QueryFullProcessImageNameW(h, 0, buf, self.ct.byref(size))
+        finally:
+            self.k32.CloseHandle(h)
+        return hwnd if ok and os.path.basename(buf.value).casefold() in ("sc2_x64.exe", "sc2.exe") else None
+
+    def client_area(self, hwnd):
+        """(gauche, haut, largeur, hauteur) de l'image du jeu à l'écran."""
+        r, o = self.wt.RECT(), self.wt.POINT(0, 0)
+        self.u32.GetClientRect(hwnd, self.ct.byref(r))
+        self.u32.ClientToScreen(hwnd, self.ct.byref(o))
+        return o.x, o.y, r.right, r.bottom
+
+    def cursor(self):
+        p = self.wt.POINT()
+        self.u32.GetCursorPos(self.ct.byref(p))
+        return p.x, p.y
+
+    def wanted_hotkeys(self):
+        """Touches à réserver maintenant : {id: (ressource, touche)}. Sans alliés, SC2 garde - et +."""
+        if not (self.settings["enabled"] and self.in_team_game() and self.sc2_window()):
+            return {}
+        return dict(enumerate(((kind, vk) for kind, keys in REQUEST_KEYS.items() for vk in keys), 1))
+
+    def sync_hotkeys(self, active, failed):
+        wanted = self.wanted_hotkeys()
+        for i in [i for i in active if i not in wanted]:
+            self.u32.UnregisterHotKey(None, i)
+            del active[i]
+        for i, (kind, vk) in wanted.items():
+            if i in active:
+                continue
+            if self.u32.RegisterHotKey(None, i, 0x4000, vk):  # MOD_NOREPEAT
+                active[i] = kind
+            elif i not in failed:
+                failed.add(i)
+                log(f"Demande de ressources : touche {vk:#x} déjà réservée par un autre programme")
+
+    def run(self):
+        active, failed = {}, set()
+        msg = self.wt.MSG()
+        next_sync = 0
+        while True:
+            try:
+                if time.time() >= next_sync:
+                    self.sync_hotkeys(active, failed)
+                    next_sync = time.time() + 0.1
+                while self.u32.PeekMessageW(self.ct.byref(msg), None, 0x0312, 0x0312, 1):  # WM_HOTKEY
+                    if msg.wParam in active:
+                        self.pressed(active[msg.wParam])
+            except Exception as e:
+                log(f"Demande de ressources : erreur {e}")
+                time.sleep(1)
+            time.sleep(0.015 if active else 0.1)
+
+    def pressed(self, kind):
+        hwnd = self.sc2_window()
+        if not hwnd or not self.in_team_game() or not self.settings[kind]:
+            return
+        # ne pas couper une sélection à la souris en cours
+        limit = time.time() + 1
+        while self.down(1) or self.down(2):
+            if time.time() > limit:
+                return
+            time.sleep(0.01)
+        back = self.cursor()
+        try:
+            result = self.request(kind, hwnd)
+        finally:
+            self.u32.SetCursorPos(*back)
+        log(f"Demande de ressources ({kind}) : {result}")
+        self.events.put(("request_status", result))
+
+    def grab(self, x, y, w, h):
+        """Copie d'une zone de l'écran : octets BGRA, ligne par ligne depuis le haut."""
+        ct = self.ct
+        screen = self.u32.GetDC(None)
+        mem = self.gdi.CreateCompatibleDC(screen)
+        bmp = self.gdi.CreateCompatibleBitmap(screen, w, h)
+        old = self.gdi.SelectObject(mem, bmp)
+        try:
+            self.gdi.BitBlt(mem, 0, 0, w, h, screen, x, y, 0x00CC0020)  # SRCCOPY
+            self.gdi.SelectObject(mem, old)
+            # BITMAPINFOHEADER : 32 bits, hauteur négative = de haut en bas
+            header = (ct.c_uint32 * 11)(40, w, (-h) & 0xFFFFFFFF, 1 | 32 << 16)
+            buf = ct.create_string_buffer(w * h * 4)
+            self.gdi.GetDIBits(mem, bmp, 0, h, buf, header, 0)
+            return buf.raw
+        finally:
+            self.gdi.DeleteObject(bmp)
+            self.gdi.DeleteDC(mem)
+            self.u32.ReleaseDC(None, screen)
+
+    def trade_rows(self, hwnd):
+        """Nombre de lignes du panneau d'échange (alliés + « Demander »), 0 s'il est fermé.
+        On cherche les bords verticaux du cadre des flèches : deux traits plus clairs que leurs voisins,
+        quelle que soit la couleur (elle change avec la race)."""
+        left, top, w, h = self.client_area(hwnd)
+        k = h / 1080
+        bl, br, y0, y1 = TRADE_BOX
+        gx, gw, gh = round(left + w - (bl + 12) * k), round((bl - br + 24) * k), round((y1 + 4 * TRADE_ROW) * k)
+        data = self.grab(gx, top, gw, gh)
+
+        def lum(x, y):
+            i = (y * gw + x) * 4
+            return max(data[i:i + 3])
+
+        def edge(dist, a, b):
+            """Trait vertical continu entre les lignes a et b, à 2 pixels près."""
+            cx, d, off = round((bl + 12 - dist) * k), max(3, round(5 * k)), max(2, round(2 * k))
+            for x in range(cx - off, cx + off + 1):
+                if x - d < 0 or x + d >= gw:
+                    continue
+                hits = sum(lum(x, y) > max(lum(x - d, y), lum(x + d, y)) + 25 for y in range(a, b))
+                if hits >= 0.8 * (b - a):
+                    return True
+            return False
+
+        n = 0
+        while n < 4:
+            a, b = round((y0 + 3 + n * TRADE_ROW) * k), round((y1 - 3 + n * TRADE_ROW) * k)
+            if not (edge(bl, a, b) and edge(br, a, b)):
+                break
+            n += 1
+        return n if n >= 2 else 0  # toujours au moins un allié et « Demander »
+
+    def field_is_zero(self, hwnd, kind, row):
+        """Le montant affiché est-il 0 ? Un seul chiffre = 0, car les montants vont par dizaines au moins.
+        None si aucun texte clair n'est visible."""
+        left, top, w, h = self.client_area(hwnd)
+        k = h / 1080
+        a, b = TRADE_FIELD[kind]
+        gw, gh = round((a - b) * k), round(16 * k)
+        data = self.grab(round(left + w - a * k), round(top + (TRADE_SEND[1] - 9 + row * TRADE_ROW) * k), gw, gh)
+        cols = [x for x in range(gw) if any(min(data[(y * gw + x) * 4:(y * gw + x) * 4 + 3]) > 150
+                                            for y in range(gh))]
+        return cols[-1] - cols[0] < 19 * k if cols else None
+
+    def reset_field(self, hwnd, kind, row):
+        """Ramène un montant à 0 : SC2 garde ceux de la demande précédente. False si interrompu."""
+        for i in range(REQUEST_MAX // 50 + 5):
+            zero = self.field_is_zero(hwnd, kind, row)
+            # montant illisible : on défait au moins les clics de la dernière demande
+            if zero or zero is None and i >= self.last_clicks[kind]:
+                break
+            if not self.click(hwnd, TRADE_LESS[kind], row):
+                return False
+        else:
+            return False
+        self.last_clicks[kind] = 0
+        return True
+
+    def wait_rows(self, hwnd, want_open, timeout=0.8):
+        """Attend l'ouverture (affichage stable) ou la fermeture du panneau ; renvoie le nombre de lignes."""
+        limit, last = time.time() + timeout, -1
+        while True:
+            n = self.trade_rows(hwnd)
+            if n == last and bool(n) == want_open or time.time() > limit:
+                return n
+            last = n
+            time.sleep(0.03)
+
+    def click(self, hwnd, pos, row=0):
+        """Clic à une position du panneau. False si SC2 n'est plus devant ou si Ctrl/Maj/Alt change le clic."""
+        if self.u32.GetForegroundWindow() != hwnd or any(self.down(k) for k in (0x10, 0x11, 0x12)):
+            return False
+        left, top, w, h = self.client_area(hwnd)
+        k = h / 1080
+        self.u32.SetCursorPos(round(left + w - pos[0] * k), round(top + (pos[1] + row * TRADE_ROW) * k))
+        time.sleep(0.02)
+        self.u32.mouse_event(0x0002, 0, 0, 0, 0)  # bouton gauche enfoncé
+        try:
+            time.sleep(0.02)
+        finally:
+            self.u32.mouse_event(0x0004, 0, 0, 0, 0)  # relâché
+        time.sleep(0.02)
+        return True
+
+    def request(self, kind, hwnd):
+        cfg = self.settings
+        rows = self.trade_rows(hwnd)
+        opened = not rows
+        if opened:
+            if not self.click(hwnd, TRADE_ICON):
+                return "interrompue"
+            rows = self.wait_rows(hwnd, True)
+            if not rows:
+                return "panneau d'échange non détecté"
+        row = rows - 1  # « Demander » est la dernière ligne
+        n = request_clicks(cfg[kind], cfg["step"])
+        done = all(self.reset_field(hwnd, k, row) for k in REQUEST_KEYS)
+        if done:
+            self.last_clicks[kind] = n
+            done = all(self.click(hwnd, TRADE_ARROW[kind], row) for _ in range(n))
+        if done:
+            time.sleep(0.05)  # le temps que le bouton Requête s'active
+            done = self.click(hwnd, TRADE_SEND, row)
+        if opened and self.wait_rows(hwnd, False, 0.2):
+            # Fermer n'est repéré que pour un allié ; sinon la double flèche
+            for pos in ([TRADE_CLOSE] if rows == 2 else []) + [TRADE_ICON]:
+                if not self.click(hwnd, pos) or not self.wait_rows(hwnd, False, 0.4):
+                    break
+        return f"{n} clics, {rows - 1} allié(s)" if done else "interrompue"
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -1810,7 +2105,7 @@ class App(tk.Tk):
         C = COLORS
         self.title("SC2 Scout")
         self.geometry("1240x780")
-        self.minsize(1000, 640)
+        self.minsize(1000, 740)
         self.configure(bg=C["bg"])
         self.events = queue.Queue()
         self.overlay = None
@@ -1900,6 +2195,10 @@ class App(tk.Tk):
 
         self.game_watcher = GameWatcher(self.events, self.coach)
         self.game_watcher.start()
+        # plus de 2 joueurs = partie avec des alliés (rien à demander en 1v1)
+        self.requester = ResourceRequester(
+            self.events, lambda: len(self.game_watcher.current or ()) > 2, self.req_settings)
+        self.requester.start()
         ReplayWatcher(self.events).start()
         PulseWatcher(self.events).start()
         UpdateWatcher(self.events).start()
@@ -2014,6 +2313,53 @@ class App(tk.Tk):
                    "n'est pas enregistré, seule la session est gardée (spawningtool_session.json, "
                    "à ne pas partager).")
         self.st_refresh_account()
+
+        # --- Demande de ressources
+        self.requester = None
+        self.req_settings = clean_request_settings(cfg.get("resource_request"))
+        outer, body = make_panel(right, "Demande de ressources aux alliés")
+        outer.pack(fill="x", pady=(12, 0))
+        self.req_enabled = tk.BooleanVar(value=self.req_settings["enabled"])
+        make_check(body, "Activer les touches  -  (minerai) et  +  (gaz) en partie", self.req_enabled,
+                   self.request_changed).pack(anchor="w")
+        row = tk.Frame(body, bg=C["panel"])
+        row.pack(fill="x", pady=(8, 0))
+        self.req_spins = {}
+        for key, text, low, inc in (("minerals", "-  MINERAI", 0, 50), ("gas", "+  GAZ", 0, 50),
+                                    ("step", "PAR CLIC", 10, 10)):
+            make_label(row, text, 8, C["dim"], "bold").pack(side="left")
+            sp = ttk.Spinbox(row, from_=low, to=REQUEST_MAX, increment=inc, width=5,
+                             command=self.request_changed)
+            sp.set(self.req_settings[key])
+            for ev in ("<FocusOut>", "<Return>"):
+                sp.bind(ev, lambda e: self.request_changed())
+            sp.pack(side="left", padx=(6, 14))
+            self.req_spins[key] = sp
+        self.req_lbl = make_label(body, "", 9, C["dim"], anchor="w")
+        self.req_lbl.pack(fill="x", pady=(6, 0))
+        hint(body, "Ouvre le panneau d'échange (double flèche en haut à droite), règle le montant, clique sur "
+                   "Requête et referme. En équipe, - et + (pavé numérique conseillé) ne règlent plus la vitesse "
+                   "du jeu et ne s'écrivent plus dans le chat. Macro : usage à tes risques vis-à-vis des règles "
+                   "de Blizzard.")
+
+    def request_changed(self):
+        new = dict(self.req_settings, enabled=self.req_enabled.get())
+        for key, sp in self.req_spins.items():
+            new[key] = sp.get().strip()
+            if not new[key].isdigit():  # saisie invalide : on garde la valeur précédente
+                new[key] = self.req_settings[key]
+        self.request_apply(new)
+
+    def request_apply(self, new):
+        new = clean_request_settings(new)
+        for key, sp in self.req_spins.items():
+            if sp.get() != str(new[key]):
+                sp.set(new[key])
+        if new != self.req_settings:
+            self.req_settings = new
+            self.save_setting("resource_request", new)
+        if self.requester:
+            self.requester.settings = new
 
     def save_setting(self, key, value):
         cfg = load_config()
@@ -2576,6 +2922,8 @@ class App(tk.Tk):
                     self.close_overlay()
                 elif kind == "launch":
                     self.lbl_launch.config(text=payload)
+                elif kind == "request_status":
+                    self.req_lbl.config(text=f"Dernière demande : {payload}")
                 elif kind == "update_ready":
                     self.install_update(*payload)
                 elif kind.startswith("bo_"):
